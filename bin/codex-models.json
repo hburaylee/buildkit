@@ -1,8 +1,8 @@
 {
     "models": [
         {
-            "slug": "glm-5.3",
-            "display_name": "glm-5.3",
+            "slug": "glm-5.4",
+            "display_name": "glm-5.4",
             "description": "Z.ai's latest flagship model",
             "default_reasoning_level": "max",
             "supported_reasoning_levels": [
@@ -38,7 +38,9 @@
             "supports_parallel_tool_calls": true,
             "experimental_supported_tools": [],
             "input_modalities": [
-                "text"
+                "text",
+                "image",
+                "audio"
             ]
         },
         {

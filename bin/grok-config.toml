@@ -6,8 +6,8 @@ startup_timeout_sec = 30
 tool_timeout_sec = 120
 
 [model.glm]
-model = "glm-5.3"
-name = "glm-5.3"
+model = "glm-5.4"
+name = "glm-5.4"
 base_url = "https://open.bigmodel.cn/api/coding/paas/v4"
 env_key = "ZAI_API_KEY"
 api_backend = "chat_completions"
