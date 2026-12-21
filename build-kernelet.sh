@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 
-# 构建/运行 kernelet（设计文档在 ./kernelet，实现在 ./linux，均为本目录下的真实目录）
+# 构建/运行 kernelet（设计文档在 ./kernelet，内核树在 ./linux，均为本目录下的真实目录）
 #
-#   ./build-kernelet.sh download     # 拉取源码: linux (dev-kernelet-v2) + kernelet (main); 已存在则跳过
+# linux/ 是原生 v6.12 树；构建时由 kernelet/prototype 的
+# Makefile 自动给它打 carrier-hooks 补丁（幂等），endovisor.ko 则从
+# kernelet/prototype/linux/endovisor 以树外模块方式编译。
+#
+#   ./build-kernelet.sh download     # 拉取源码: linux + kernelet; 已存在则跳过
 #   ./build-kernelet.sh              # 全量构建: 内核+endovisor.ko、镜像、host 运行时 (缺源码时自动 download)
-#   ./build-kernelet.sh kernel       # 只构建内核 (bzImage + virt/endovisor/endovisor.ko)
+#   ./build-kernelet.sh kernel       # 只构建内核 (bzImage + endovisor.ko)
 #   ./build-kernelet.sh image        # 只构建 kernelet 镜像 (KLET_KERNEL=hello 可换 probe/mem/...)
 #   ./build-kernelet.sh runtime      # 只构建 host 运行时 (holder 等)
 #   ./build-kernelet.sh run [test]   # QEMU 运行测试, 默认 hello; test 可为 probe/mem-func/pie/...
@@ -39,28 +43,26 @@ do_download() {
 [ -d linux ] && [ -d kernelet ] || do_download
 linux_dir="$(pwd)/linux"
 proto_dir="$(pwd)/kernelet/prototype"
-fragment="$proto_dir/linux/config.fragment"
-endovisor_ko="$linux_dir/virt/endovisor/endovisor.ko"
+endovisor_ko="$proto_dir/linux/endovisor/endovisor.ko"
 jobs=$(nproc)
 klet_kernel="${KLET_KERNEL:-hello}"
 
 echo ">>> build ${app}"
 
-# 前置检查: linux 树必须是打过 carrier-hooks 补丁、含 endovisor 模块的树
-[ -e "$linux_dir/include/linux/kernelet.h" ] || {
-    echo "[Err] $linux_dir 没有 include/linux/kernelet.h" >&2; exit 1; }
-[ -d "$linux_dir/virt/endovisor" ] || {
-    echo "[Err] $linux_dir 缺少 virt/endovisor/" >&2; exit 1; }
+# 前置检查: 原生内核树 + prototype 的补丁与树外 endovisor 源码
+[ -e "$linux_dir/Makefile" ] || {
+    echo "[Err] $linux_dir 不是内核源码树" >&2; exit 1; }
+[ -f "$proto_dir/linux/patches/0001-carrier-hooks.patch" ] || {
+    echo "[Err] 缺少 $proto_dir/linux/patches/0001-carrier-hooks.patch" >&2; exit 1; }
+[ -f "$proto_dir/linux/endovisor/Makefile" ] || {
+    echo "[Err] 缺少 $proto_dir/linux/endovisor/ (树外 endovisor 模块源码)" >&2; exit 1; }
 
 do_kernel() {
-    pushd "$linux_dir"
-        # tinyconfig + 原型 fragment + CONFIG_ENDOVISOR=m, 每次重新生成, 幂等
-        make ARCH=x86_64 tinyconfig
-        { cat "$fragment"; echo 'CONFIG_ENDOVISOR=m'; } > /tmp/klet.config
-        ARCH=x86_64 ./scripts/kconfig/merge_config.sh -m -O . .config /tmp/klet.config
-        make ARCH=x86_64 olddefconfig
-        make ARCH=x86_64 -j$jobs bzImage modules
-    popd
+    # linux 目标自动完成: 打 carrier-hooks 补丁(幂等) -> tinyconfig+config.fragment
+    # -> bzImage + modules + modules_prepare; LINUX_DIR 指向共享的 ./linux 树
+    make -C "$proto_dir" linux LINUX_DIR="$linux_dir" JOBS=$jobs
+    # endovisor.ko: 树外模块, 无需 CONFIG_ENDOVISOR
+    make -C "$proto_dir" module DIR=linux/endovisor LINUX_DIR="$linux_dir" JOBS=$jobs
     ls -l "$linux_dir/arch/x86/boot/bzImage" "$endovisor_ko"
 }
 
@@ -75,7 +77,7 @@ do_runtime() {
 
 do_run() {
     local test="${1:-hello}"
-    make -C "$proto_dir" "$test" LINUX_DIR="$linux_dir" ENDOVISOR_KO="$endovisor_ko"
+    make -C "$proto_dir" "$test" LINUX_DIR="$linux_dir" ENDOVISOR_KO="$endovisor_ko" JOBS=$jobs
 }
 
 case "$1" in
