@@ -16,7 +16,7 @@ cd $(dirname $0)
 app="kernelet"
 
 linux_repo="https://cnb.cool/rayylee/linux"
-linux_branch="dev-kernelet-v2"
+linux_branch="release-v6.12"
 kernelet_repo="https://cnb.cool/rayylee/kernelet"
 kernelet_branch="main"
 
