@@ -1,42 +1,52 @@
+
 #!/usr/bin/env bash
 #
-# build-velaclaw.sh — VelaClaw (packages/ai_agent) 一键下载与编译脚本
+# build-openvela.sh — openvelaAgent (apps/frameworks/agent) 一键安装与编译脚本
 #
 # 依据文档:
 #   - docs/zh-cn/quickstart/openvela_ubuntu_quick_start.md (openvela 环境搭建/源码下载/编译)
-#   - packages/ai_agent/README.md                          (AI Agent 启用/编译/Linux 独立编译)
+#   - apps/frameworks/agent/README.md                      (openvelaAgent 启用/编译/Linux 独立编译)
 #
 # 用法:
-#   ./build-velaclaw.sh <命令>
+#   ./build-openvela.sh <命令>
 #
 # 命令:
-#   all         下载源码 → 启用 AI Agent → 编译固件 (完整流程)
-#   download    安装依赖并下载 openvela 源码 (repo init + sync)
-#   enable      在板级 defconfig 中启用 AI Agent (幂等, 非交互)
+#   all         下载源码 → 安装 openvelaAgent → 编译固件 (完整流程)
+#   download    安装依赖并下载 openvela 基础源码 (repo init + sync)
+#   install     把 openvelaAgent 源码同步到 apps/frameworks/agent (幂等, 增量覆盖)
+#   enable      在板级 defconfig 中启用 AGENT_MAIN (幂等, 非交互)
 #   menuconfig  打开 menuconfig 手动调整配置
-#   build       编译 openvela 固件
+#   build       编译 openvela 固件 (自动先执行 install + enable)
 #   emulator    启动 Vela Emulator 运行编译产物
-#   linux       Linux 独立编译 ai_agent (无需完整 openvela 源码)
+#   linux       Linux 独立编译 agent_main (无需完整 openvela 源码)
 #   help        显示帮助
 #
 # 环境变量 (均有默认值):
 #   OPENVELA_DIR       openvela 源码目录          (默认: <脚本所在目录>/openvela)
-#   VELACLAW_SOURCE    源码平台 github|gitee|gitcode (默认: github)
-#   VELACLAW_PROTO     传输协议 ssh|https           (默认: https)
-#   VELACLAW_CONFIG    板级配置名                   (默认: goldfish-arm64-v8a-ap)
-#   VELACLAW_JOBS      编译并行数                   (默认: nproc)
-#   VELACLAW_BUILD_TYPE  Linux 独立编译类型          (默认: Release)
-#   VELACLAW_CMAKE_EXTRA  Linux 独立编译附加参数, 如
-#                        "-DAGENT_ENABLE_MCP=ON -DAGENT_STATIC=ON"
+#   AGENT_SOURCE       openvelaAgent 源码目录     (默认: <脚本所在目录>/openvelaAgent)
+#   OPENVELA_SOURCE    基础源码平台 github|gitee|gitcode (默认: github)
+#   OPENVELA_PROTO     传输协议 ssh|https         (默认: https)
+#   AGENT_CONFIG       板级配置名                 (默认: goldfish-arm64-v8a-ap)
+#   AGENT_JOBS         编译并行数                 (默认: nproc)
+#   AGENT_BUILD_TYPE   Linux 独立编译类型         (默认: Release)
+#   AGENT_CMAKE_EXTRA  Linux 独立编译附加参数, 如
+#                      "-DAGENT_MAIN_SANITIZE=ON"
 #
 # 示例:
-#   ./build-velaclaw.sh all                                    # 完整流程
-#   VELACLAW_SOURCE=gitee ./build-velaclaw.sh download         # 从 Gitee 拉源码
-#   ./build-velaclaw.sh build                                  # 只编译
-#   ./build-velaclaw.sh emulator                               # 跑模拟器
-#   ./build-velaclaw.sh linux                                  # Linux 独立编译
-#   VELACLAW_CMAKE_EXTRA="-DAGENT_ENABLE_MQTT=ON -DAGENT_STATIC=ON" \
-#       ./build-velaclaw.sh linux                              # 独立编译(开MQTT+静态)
+#   ./build-openvela.sh all                                    # 完整流程
+#   OPENVELA_SOURCE=gitee ./build-openvela.sh download         # 从 Gitee 拉基础源码
+#   ./build-openvela.sh install                                # 更新树内 agent 源码
+#   ./build-openvela.sh build                                  # 只编译
+#   ./build-openvela.sh emulator                               # 跑模拟器
+#   ./build-openvela.sh linux                                  # Linux 独立编译
+#   AGENT_CMAKE_EXTRA="-DAGENT_MAIN_SANITIZE=ON" \
+#       ./build-openvela.sh linux                              # 独立编译(开 ASan+UBSan)
+#
+# 说明:
+#   openvelaAgent 不在 openvela 的 repo manifest 里, 由本脚本的 install 命令
+#   放置到 apps/frameworks/agent。树内依赖 (apps/netutils/cjson、
+#   apps/crypto/mbedtls) 由 manifest 管理, 板级 defconfig 需开启
+#   CONFIG_AGENT_MAIN 及其依赖 (enable 命令自动追加)。
 #
 
 set -euo pipefail
@@ -46,27 +56,37 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 OPENVELA_DIR="${OPENVELA_DIR:-${SCRIPT_DIR}/openvela}"
-VELACLAW_SOURCE="${VELACLAW_SOURCE:-github}"
-VELACLAW_PROTO="${VELACLAW_PROTO:-https}"
-VELACLAW_CONFIG="${VELACLAW_CONFIG:-goldfish-arm64-v8a-ap}"
-VELACLAW_JOBS="${VELACLAW_JOBS:-$(nproc 2>/dev/null || echo 4)}"
-VELACLAW_BUILD_TYPE="${VELACLAW_BUILD_TYPE:-Release}"
-VELACLAW_CMAKE_EXTRA="${VELACLAW_CMAKE_EXTRA:-}"
+AGENT_SOURCE="${AGENT_SOURCE:-${SCRIPT_DIR}/openvelaAgent}"
+AGENT_TARGET_DIR="${OPENVELA_DIR}/apps/frameworks/agent"
 
-BOARD_CONFIG_PATH="vendor/openvela/boards/vela/configs/${VELACLAW_CONFIG}"
-AGENT_PACKAGE_DIR="${OPENVELA_DIR}/packages/ai_agent"
+OPENVELA_SOURCE="${OPENVELA_SOURCE:-github}"
+OPENVELA_PROTO="${OPENVELA_PROTO:-https}"
+AGENT_CONFIG="${AGENT_CONFIG:-goldfish-arm64-v8a-ap}"
+AGENT_JOBS="${AGENT_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+AGENT_BUILD_TYPE="${AGENT_BUILD_TYPE:-Release}"
+AGENT_CMAKE_EXTRA="${AGENT_CMAKE_EXTRA:-}"
 
-# AI Agent 需要的额外 Kconfig 项 (SYSTEM_POPEN 供 run_shell 工具使用)
+BOARD_CONFIG_PATH="vendor/openvela/boards/vela/configs/${AGENT_CONFIG}"
+
+# openvelaAgent 需要的 Kconfig 项:
+#   AGENT_MAIN 依赖 LLM_ROUTE 与 PROTO_ADAPTER_CLIENT/SERVER (Kconfig 不自动
+#   拉齐依赖, 需显式打开); PROTO_ADAPTER_* 包在 if PROTO_ADAPTER 块内, 父开关
+#   PROTO_ADAPTER 也要打开。SYSTEM_POPEN 供 run_shell 工具使用。
+#   CJSON/MBEDTLS/OPENSSL_WRAPPER 在 goldfish 板级默认已开启。
 AGENT_DEFCONFIG_LINES=(
-    "CONFIG_EXAMPLES_AI_AGENT_VELA=y"
+    "CONFIG_AGENT_MAIN=y"
+    "CONFIG_LLM_ROUTE=y"
+    "CONFIG_PROTO_ADAPTER=y"
+    "CONFIG_PROTO_ADAPTER_CLIENT=y"
+    "CONFIG_PROTO_ADAPTER_SERVER=y"
     "CONFIG_SYSTEM_POPEN=y"
 )
 
 # ── 工具函数 ─────────────────────────────────────────────────────────────────
 
-info()  { printf '\033[1;32m[velaclaw]\033[0m %s\n' "$*"; }
-warn()  { printf '\033[1;33m[velaclaw]\033[0m %s\n' "$*" >&2; }
-die()   { printf '\033[1;31m[velaclaw 错误]\033[0m %s\n' "$*" >&2; exit 1; }
+info()  { printf '\033[1;32m[agent]\033[0m %s\n' "$*"; }
+warn()  { printf '\033[1;33m[agent]\033[0m %s\n' "$*" >&2; }
+die()   { printf '\033[1;31m[agent 错误]\033[0m %s\n' "$*" >&2; exit 1; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -82,15 +102,15 @@ as_root() {
 }
 
 manifest_url() {
-    case "${VELACLAW_SOURCE}:${VELACLAW_PROTO}" in
-        github:ssh)  echo "ssh://git@github.com/open-vela/manifests.git" ;;
+    case "${OPENVELA_SOURCE}:${OPENVELA_PROTO}" in
+        github:ssh)   echo "ssh://git@github.com/open-vela/manifests.git" ;;
         github:https) echo "https://github.com/open-vela/manifests.git" ;;
-        gitee:ssh)   echo "ssh://git@gitee.com/open-vela/manifests.git" ;;
-        gitee:https) echo "https://gitee.com/open-vela/manifests.git" ;;
-        gitcode:ssh) echo "ssh://git@gitcode.com/open-vela/manifests.git" ;;
+        gitee:ssh)    echo "ssh://git@gitee.com/open-vela/manifests.git" ;;
+        gitee:https)  echo "https://gitee.com/open-vela/manifests.git" ;;
+        gitcode:ssh)  echo "ssh://git@gitcode.com/open-vela/manifests.git" ;;
         gitcode:https) echo "https://gitcode.com/open-vela/manifests.git" ;;
-        *) die "无效的源码平台/协议: ${VELACLAW_SOURCE}/${VELACLAW_PROTO} \
-(可选 VELACLAW_SOURCE=github|gitee|gitcode, VELACLAW_PROTO=ssh|https)" ;;
+        *) die "无效的源码平台/协议: ${OPENVELA_SOURCE}/${OPENVELA_PROTO} \
+(可选 OPENVELA_SOURCE=github|gitee|gitcode, OPENVELA_PROTO=ssh|https)" ;;
     esac
 }
 
@@ -145,7 +165,7 @@ install_repo_tool() {
     have repo || die "repo 安装后仍不可用, 请检查 PATH"
 }
 
-# ── 步骤 2: 下载源码 (对应快速入门「步骤二」) ───────────────────────────────
+# ── 步骤 2: 下载基础源码 (对应快速入门「步骤二」) ───────────────────────────
 
 cmd_download() {
     install_deps
@@ -155,7 +175,7 @@ cmd_download() {
         info "检测到已有 openvela 工作区: ${OPENVELA_DIR}, 跳过 repo init"
     else
         info "初始化 openvela 工作区: ${OPENVELA_DIR}"
-        info "源码平台: ${VELACLAW_SOURCE} (${VELACLAW_PROTO})"
+        info "源码平台: ${OPENVELA_SOURCE} (${OPENVELA_PROTO})"
         mkdir -p "${OPENVELA_DIR}"
         (
             cd "${OPENVELA_DIR}"
@@ -168,19 +188,41 @@ cmd_download() {
     info "同步源码 (repo sync, 首次耗时较长, 中断后可重复执行本命令续传)..."
     (
         cd "${OPENVELA_DIR}"
-        repo sync -c -j"${VELACLAW_JOBS}"
+        repo sync -c -j"${AGENT_JOBS}"
     )
-    info "源码同步完成 (ai_agent 位于 packages/ai_agent, 由 manifest 自动管理)"
+    info "基础源码同步完成 (openvelaAgent 不在 manifest 内, 请执行 install 命令放置)"
 }
 
-# ── 步骤 3: 启用 AI Agent (对应 README「menuconfig 启用」, 非交互版) ────────
+# ── 步骤 3: 安装 openvelaAgent 源码到 apps/frameworks/agent ─────────────────
+
+cmd_install() {
+    [ -d "${AGENT_SOURCE}" ] || die "未找到 openvelaAgent 源码: ${AGENT_SOURCE} \
+(请 clone openvelaAgent 仓库到该路径, 或用 AGENT_SOURCE 环境变量指定)"
+    [ -d "${OPENVELA_DIR}/apps/frameworks" ] || die "openvela 源码树不完整: 未找到 \
+${OPENVELA_DIR}/apps/frameworks (先执行 download)"
+
+    info "同步 openvelaAgent: ${AGENT_SOURCE} -> ${AGENT_TARGET_DIR}"
+    if have rsync; then
+        # --delete: 以 openvelaAgent 仓库为准, 清理树内已删除的文件;
+        # 排除本脚本在源仓库里生成的构建目录
+        rsync -a --delete --exclude '.git/' --exclude 'build-linux/' \
+            "${AGENT_SOURCE}/" "${AGENT_TARGET_DIR}/"
+    else
+        # 无 rsync 时退化为整目录替换
+        rm -rf "${AGENT_TARGET_DIR}"
+        cp -a "${AGENT_SOURCE}" "${AGENT_TARGET_DIR}"
+    fi
+    info "安装完成。下一步: $(basename "$0") enable && $(basename "$0") build"
+}
+
+# ── 步骤 4: 启用 Agent 配置 (对应 agent README「menuconfig 启用」, 非交互版) ─
 
 cmd_enable() {
     [ -d "${OPENVELA_DIR}" ] || die "openvela 目录不存在: ${OPENVELA_DIR} (先执行 download)"
     local defconfig="${OPENVELA_DIR}/${BOARD_CONFIG_PATH}/defconfig"
-    [ -f "$defconfig" ] || die "defconfig 不存在: ${defconfig} (检查 VELACLAW_CONFIG)"
+    [ -f "$defconfig" ] || die "defconfig 不存在: ${defconfig} (检查 AGENT_CONFIG)"
 
-    info "板级配置: ${VELACLAW_CONFIG}"
+    info "板级配置: ${AGENT_CONFIG}"
     local changed=0
 
     for line in "${AGENT_DEFCONFIG_LINES[@]}"; do
@@ -198,9 +240,9 @@ cmd_enable() {
     done
 
     if [ "$changed" -eq 0 ]; then
-        info "AI Agent 已启用 (defconfig 无需修改)"
+        info "openvelaAgent 已启用 (defconfig 无需修改)"
     else
-        info "defconfig 已更新, 其余模块 (FEISHU/WEIXIN/MQTT/NODE/MCP) 走 Kconfig 默认值(y)"
+        info "defconfig 已更新, 其余模块 (WS/MCP/A2A/HEALTH_TOOLS 等) 走 Kconfig 默认值"
     fi
 }
 
@@ -214,55 +256,62 @@ cmd_menuconfig() {
 
 cmd_build() {
     [ -d "${OPENVELA_DIR}" ] || die "openvela 目录不存在: ${OPENVELA_DIR} (先执行 download)"
-    [ -d "${AGENT_PACKAGE_DIR}" ] || die "未找到 ai_agent 包: ${AGENT_PACKAGE_DIR}"
+    [ -d "${AGENT_TARGET_DIR}" ] || die "未找到 openvelaAgent: ${AGENT_TARGET_DIR} (先执行 install)"
+    cmd_install
     cmd_enable
-    info "编译 openvela (${VELACLAW_CONFIG}, -j${VELACLAW_JOBS})..."
+    info "编译 openvela (${AGENT_CONFIG}, -j${AGENT_JOBS})..."
     (
         cd "${OPENVELA_DIR}"
-        ./build.sh "${BOARD_CONFIG_PATH}/" --cmake -j"${VELACLAW_JOBS}"
+        ./build.sh "${BOARD_CONFIG_PATH}/" --cmake -j"${AGENT_JOBS}"
     )
-    info "编译完成, 产物: ${OPENVELA_DIR}/cmake_out/vela_${VELACLAW_CONFIG}/"
+    info "编译完成, 产物: ${OPENVELA_DIR}/cmake_out/vela_${AGENT_CONFIG}/"
     info "运行模拟器: ${SCRIPT_DIR}/$(basename "$0") emulator"
 }
 
 cmd_emulator() {
-    local out="${OPENVELA_DIR}/cmake_out/vela_${VELACLAW_CONFIG}"
+    local out="${OPENVELA_DIR}/cmake_out/vela_${AGENT_CONFIG}"
     [ -d "$out" ] || die "编译产物不存在: ${out} (先执行 build)"
     info "启动 Vela Emulator..."
     (
         cd "${OPENVELA_DIR}"
-        ./emulator.sh "cmake_out/vela_${VELACLAW_CONFIG}" -no-window
+        ./emulator.sh "cmake_out/vela_${AGENT_CONFIG}" -no-window
     )
 }
 
-# ── Linux 独立编译 (对应 README「方式二: Linux 独立编译」) ──────────────────
+# ── Linux 独立编译 (对应 agent README「Linux 构建」) ─────────────────────────
 
 cmd_linux() {
-    local pkg="${AGENT_PACKAGE_DIR}"
-    if [ ! -d "$pkg" ]; then
-        # 允许直接用独立仓库 (不含完整 openvela 时)
-        pkg="${SCRIPT_DIR}/packages_ai_agent"
-        [ -d "$pkg" ] || die "未找到 ai_agent 源码 (${AGENT_PACKAGE_DIR} 或 ${pkg})"
+    # 优先在源仓库构建, 避免构建产物混入树内派生副本 (install 会清理它)
+    local pkg=""
+    if [ -d "${AGENT_SOURCE}/agent_main" ]; then
+        pkg="${AGENT_SOURCE}/agent_main"
+    elif [ -d "${AGENT_TARGET_DIR}/agent_main" ]; then
+        pkg="${AGENT_TARGET_DIR}/agent_main"
+    else
+        die "未找到 agent_main (查过 ${AGENT_SOURCE} 与 ${AGENT_TARGET_DIR})"
     fi
 
-    # 依赖: libmbedtls-dev
-    if ! pkg-config --exists mbedtls 2>/dev/null; then
-        info "安装 libmbedtls-dev (独立编译依赖)..."
-        as_root apt update
-        as_root apt install -y libmbedtls-dev pkg-config
+    # 在 openvela 树内时使用树内的 cJSON / mbedTLS 3.x 源码;
+    # 树外构建请通过 AGENT_CMAKE_EXTRA 传入:
+    #   -DAGENT_MAIN_CJSON_DIR=<含 cJSON.c 的目录>
+    #   -DAGENT_MAIN_MBEDTLS_DIR=<mbedtls 源码目录>
+    local extra=()
+    if [ -f "${OPENVELA_DIR}/apps/netutils/cjson/cJSON/cJSON.c" ]; then
+        extra+=("-DAGENT_MAIN_CJSON_DIR=${OPENVELA_DIR}/apps/netutils/cjson/cJSON")
+        extra+=("-DAGENT_MAIN_MBEDTLS_DIR=${OPENVELA_DIR}/apps/crypto/mbedtls/mbedtls")
     fi
 
     info "Linux 独立编译: ${pkg}"
     (
         cd "$pkg"
         # shellcheck disable=SC2086
-        cmake -B build-linux -DAGENT_STANDALONE=ON \
-            -DCMAKE_BUILD_TYPE="${VELACLAW_BUILD_TYPE}" \
-            ${VELACLAW_CMAKE_EXTRA}
-        cmake --build build-linux -j"${VELACLAW_JOBS}"
+        cmake -B build-linux -DCMAKE_BUILD_TYPE="${AGENT_BUILD_TYPE}" \
+            ${extra[@]+"${extra[@]}"} ${AGENT_CMAKE_EXTRA}
+        cmake --build build-linux -j"${AGENT_JOBS}"
     )
-    info "编译完成: ${pkg}/build-linux/ai_agent"
-    info "运行: ${pkg}/build-linux/ai_agent   (数据目录 ${pkg}/build-linux/agent-data/)"
+    info "编译完成: ${pkg}/build-linux/agent_main"
+    info "运行: AGENT_DEVICE_MOCK=1 ${pkg}/build-linux/agent_main  (无穿戴硬件时返回模拟数据)"
+    info "控制台: router_set mimo <api_key> → router_model 0 mimo-v2.6-flash → ask hi"
 }
 
 # ── 入口 ─────────────────────────────────────────────────────────────────────
@@ -274,12 +323,13 @@ cmd_all() {
 }
 
 cmd_help() {
-    sed -n '3,50p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '3,52p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 case "${1:-help}" in
     all)        cmd_all ;;
     download)   cmd_download ;;
+    install)    cmd_install ;;
     enable)     cmd_enable ;;
     menuconfig) cmd_menuconfig ;;
     build)      cmd_build ;;
@@ -288,4 +338,3 @@ case "${1:-help}" in
     help|-h|--help) cmd_help ;;
     *)          die "未知命令: $1 (执行 $(basename "$0") help 查看用法)" ;;
 esac
-
