@@ -1,4 +1,3 @@
-
 #!/usr/bin/env bash
 #
 # build-openvela.sh — openvelaAgent (apps/frameworks/agent) 一键安装与编译脚本
@@ -14,7 +13,7 @@
 #   all         下载源码 → 安装 openvelaAgent → 编译固件 (完整流程)
 #   download    安装依赖并下载 openvela 基础源码 (repo init + sync)
 #   install     把 openvelaAgent 源码同步到 apps/frameworks/agent (幂等, 增量覆盖)
-#   enable      在板级 defconfig 中启用 AGENT_MAIN (幂等, 非交互)
+#   enable      自动写入/修正 openvelaAgent 所需板级配置 (幂等, 非交互)
 #   menuconfig  打开 menuconfig 手动调整配置
 #   build       编译 openvela 固件 (自动先执行 install + enable)
 #   emulator    启动 Vela Emulator 运行编译产物
@@ -68,18 +67,42 @@ AGENT_CMAKE_EXTRA="${AGENT_CMAKE_EXTRA:-}"
 
 BOARD_CONFIG_PATH="vendor/openvela/boards/vela/configs/${AGENT_CONFIG}"
 
-# openvelaAgent 需要的 Kconfig 项:
+# openvelaAgent 需要的板级 Kconfig (enable 命令幂等写入 defconfig):
 #   AGENT_MAIN 依赖 LLM_ROUTE 与 PROTO_ADAPTER_CLIENT/SERVER (Kconfig 不自动
 #   拉齐依赖, 需显式打开); PROTO_ADAPTER_* 包在 if PROTO_ADAPTER 块内, 父开关
 #   PROTO_ADAPTER 也要打开。SYSTEM_POPEN 供 run_shell 工具使用。
 #   CJSON/MBEDTLS/OPENSSL_WRAPPER 在 goldfish 板级默认已开启。
-AGENT_DEFCONFIG_LINES=(
+#
+#   MQ_MAXMSGSIZE   默认 32, 而 appfunction 服务用 4096 字节消息创建 mqueue,
+#                   超限触发内核断言 (mq_msgqalloc.c:76) 杀死整个任务组。
+#   WORKER_STACKSIZE 默认 8K, TLS 握手中 mbedTLS AES 密钥调度表 (~4KB 局部
+#                   变量) 会写穿线程栈 (KASAN 报 aes_gen_tables 越界)。
+#   SYSLOG_DEVPATH  指向控制台串口, agent 的错误日志 (LLM 401 等) 才能在
+#                   模拟器串口上看到。
+#
+# 显式关闭的 Kconfig (模拟器场景):
+#   DRIVERS_IEEE80211 / WIRELESS_WAPI  模拟器无 WiFi 硬件; 且开启时 netinit
+#                   自动配网只管 wlan0, 导致 eth0 无人配置 (无 IP)。
+#   RAMLOG_SYSLOG   ramlog 驱动会抢占注册 SYSLOG_DEVPATH 路径, 遮蔽真串口。
+#   NETINIT_NETLOCAL 置 y 会跳过 netinit_net_bringup(), eth0 不自动拉起。
+AGENT_CONFIG_SET=(
     "CONFIG_AGENT_MAIN=y"
     "CONFIG_LLM_ROUTE=y"
     "CONFIG_PROTO_ADAPTER=y"
     "CONFIG_PROTO_ADAPTER_CLIENT=y"
     "CONFIG_PROTO_ADAPTER_SERVER=y"
     "CONFIG_SYSTEM_POPEN=y"
+    "CONFIG_MQ_MAXMSGSIZE=4096"
+    "CONFIG_LLM_ROUTE_WORKER_STACKSIZE=32768"
+    'CONFIG_SYSLOG_DEVPATH="/dev/console"'
+)
+
+AGENT_CONFIG_UNSET=(
+    "CONFIG_DRIVERS_IEEE80211"
+    "CONFIG_WIRELESS_WAPI"
+    "CONFIG_WIRELESS_WAPI_CMDTOOL"
+    "CONFIG_RAMLOG_SYSLOG"
+    "CONFIG_NETINIT_NETLOCAL"
 )
 
 # ── 工具函数 ─────────────────────────────────────────────────────────────────
@@ -204,8 +227,9 @@ ${OPENVELA_DIR}/apps/frameworks (先执行 download)"
     info "同步 openvelaAgent: ${AGENT_SOURCE} -> ${AGENT_TARGET_DIR}"
     if have rsync; then
         # --delete: 以 openvelaAgent 仓库为准, 清理树内已删除的文件;
+        # -c: 按校验和比对, 避免同尺寸同 mtime 的内容差异被跳过;
         # 排除本脚本在源仓库里生成的构建目录
-        rsync -a --delete --exclude '.git/' --exclude 'build-linux/' \
+        rsync -ac --delete --exclude '.git/' --exclude 'build-linux/' \
             "${AGENT_SOURCE}/" "${AGENT_TARGET_DIR}/"
     else
         # 无 rsync 时退化为整目录替换
@@ -224,25 +248,44 @@ cmd_enable() {
 
     info "板级配置: ${AGENT_CONFIG}"
     local changed=0
+    local line sym tmp
 
-    for line in "${AGENT_DEFCONFIG_LINES[@]}"; do
-        local sym="${line%%=*}"
-        # 去掉已有的否定行 (如 "# CONFIG_XXX is not set")
-        if grep -q "^# ${sym} is not set$" "$defconfig"; then
-            sed -i "/^# ${sym} is not set$/d" "$defconfig"
-            changed=1
+    # 过滤掉某符号的全部既有行 (=取值行 与 not-set 注释行)
+    drop_sym_lines() {
+        local sym="$1" file="$2"
+        grep -v "^${sym}=" "$file" | grep -v "^# ${sym} is not set$" > "${file}.tmp" || true
+        cat "${file}.tmp" > "$file"        # 原地覆写, 保留文件权限
+        rm -f "${file}.tmp"
+    }
+
+    # 写入/修正取值: 目标行已存在则跳过, 否则清掉旧值后追加
+    for line in "${AGENT_CONFIG_SET[@]}"; do
+        sym="${line%%=*}"
+        if grep -q "^${line}\$" "$defconfig"; then
+            continue
         fi
-        if ! grep -q "^${sym}=" "$defconfig"; then
-            printf '%s\n' "$line" >> "$defconfig"
-            info "已追加 ${line}"
-            changed=1
+        drop_sym_lines "$sym" "$defconfig"
+        printf '%s\n' "$line" >> "$defconfig"
+        info "已写入 ${line}"
+        changed=1
+    done
+
+    # 显式关闭: 删除取值行并写入 not-set 行
+    for sym in "${AGENT_CONFIG_UNSET[@]}"; do
+        if grep -q "^# ${sym} is not set\$" "$defconfig" \
+           && ! grep -q "^${sym}=" "$defconfig"; then
+            continue
         fi
+        drop_sym_lines "$sym" "$defconfig"
+        printf '# %s is not set\n' "$sym" >> "$defconfig"
+        info "已关闭 ${sym}"
+        changed=1
     done
 
     if [ "$changed" -eq 0 ]; then
-        info "openvelaAgent 已启用 (defconfig 无需修改)"
+        info "板级配置已就绪 (defconfig 无需修改)"
     else
-        info "defconfig 已更新, 其余模块 (WS/MCP/A2A/HEALTH_TOOLS 等) 走 Kconfig 默认值"
+        info "defconfig 已更新, 重新编译后生效 (WS/MCP/A2A 等其余项走 Kconfig 默认值)"
     fi
 }
 
