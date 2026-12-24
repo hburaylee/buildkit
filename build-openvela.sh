@@ -10,12 +10,12 @@
 #   ./build-openvela.sh <命令>
 #
 # 命令:
-#   all         下载源码 → 安装 openvelaAgent → 编译固件 (完整流程)
+#   all         下载源码 → 软链接 openvelaAgent → 编译固件 (完整流程)
 #   download    安装依赖并下载 openvela 基础源码 (repo init + sync)
-#   install     把 openvelaAgent 源码同步到 apps/frameworks/agent (幂等, 增量覆盖)
+#   link        把 apps/frameworks/agent 指向 openvelaAgent 软链接 (改代码即时生效)
 #   enable      自动写入/修正 openvelaAgent 所需板级配置 (幂等, 非交互)
 #   menuconfig  打开 menuconfig 手动调整配置
-#   build       编译 openvela 固件 (自动先执行 install + enable)
+#   build       编译 openvela 固件 (自动先执行 link + enable)
 #   emulator    启动 Vela Emulator 运行编译产物
 #   linux       Linux 独立编译 agent_main (无需完整 openvela 源码)
 #   help        显示帮助
@@ -34,7 +34,7 @@
 # 示例:
 #   ./build-openvela.sh all                                    # 完整流程
 #   OPENVELA_SOURCE=gitee ./build-openvela.sh download         # 从 Gitee 拉基础源码
-#   ./build-openvela.sh install                                # 更新树内 agent 源码
+#   ./build-openvela.sh link                                   # 建立软链接 (build 会自动执行)
 #   ./build-openvela.sh build                                  # 只编译
 #   ./build-openvela.sh emulator                               # 跑模拟器
 #   ./build-openvela.sh linux                                  # Linux 独立编译
@@ -42,8 +42,8 @@
 #       ./build-openvela.sh linux                              # 独立编译(开 ASan+UBSan)
 #
 # 说明:
-#   openvelaAgent 不在 openvela 的 repo manifest 里, 由本脚本的 install 命令
-#   放置到 apps/frameworks/agent。树内依赖 (apps/netutils/cjson、
+#   openvelaAgent 不在 openvela 的 repo manifest 里, 由本脚本的 link 命令以
+#   软链接方式放置到 apps/frameworks/agent。树内依赖 (apps/netutils/cjson、
 #   apps/crypto/mbedtls) 由 manifest 管理, 板级 defconfig 需开启
 #   CONFIG_AGENT_MAIN 及其依赖 (enable 命令自动追加)。
 #
@@ -213,30 +213,44 @@ cmd_download() {
         cd "${OPENVELA_DIR}"
         repo sync -c -j"${AGENT_JOBS}"
     )
-    info "基础源码同步完成 (openvelaAgent 不在 manifest 内, 请执行 install 命令放置)"
+    info "基础源码同步完成 (openvelaAgent 不在 manifest 内, build 会自动软链接放置)"
 }
 
-# ── 步骤 3: 安装 openvelaAgent 源码到 apps/frameworks/agent ─────────────────
+# ── 步骤 3: 把 openvelaAgent 软链接进构建树 ─────────────────────────────────
+# apps/frameworks/agent -> AGENT_SOURCE, 改源码即时生效, 无需拷贝同步;
+# build 每次都会调用, 已是软链接时直接返回。
 
-cmd_install() {
+cmd_link() {
     [ -d "${AGENT_SOURCE}" ] || die "未找到 openvelaAgent 源码: ${AGENT_SOURCE} \
 (请 clone openvelaAgent 仓库到该路径, 或用 AGENT_SOURCE 环境变量指定)"
     [ -d "${OPENVELA_DIR}/apps/frameworks" ] || die "openvela 源码树不完整: 未找到 \
 ${OPENVELA_DIR}/apps/frameworks (先执行 download)"
 
-    info "同步 openvelaAgent: ${AGENT_SOURCE} -> ${AGENT_TARGET_DIR}"
-    if have rsync; then
-        # --delete: 以 openvelaAgent 仓库为准, 清理树内已删除的文件;
-        # -c: 按校验和比对, 避免同尺寸同 mtime 的内容差异被跳过;
-        # 排除本脚本在源仓库里生成的构建目录
-        rsync -ac --delete --exclude '.git/' --exclude 'build-linux/' \
-            "${AGENT_SOURCE}/" "${AGENT_TARGET_DIR}/"
-    else
-        # 无 rsync 时退化为整目录替换
-        rm -rf "${AGENT_TARGET_DIR}"
-        cp -a "${AGENT_SOURCE}" "${AGENT_TARGET_DIR}"
+    if [ -L "${AGENT_TARGET_DIR}" ]; then
+        info "已经是软链接: ${AGENT_TARGET_DIR} -> $(readlink "${AGENT_TARGET_DIR}")"
+        return 0
     fi
-    info "安装完成。下一步: $(basename "$0") enable && $(basename "$0") build"
+
+    local src
+    src="$(cd "${AGENT_SOURCE}" && pwd -P)"
+
+    if [ -e "${AGENT_TARGET_DIR}" ]; then
+        local bak="/tmp/frameworks-agent-backup.$(date +%Y%m%d%H%M%S)"
+        info "备份原有同步目录: ${AGENT_TARGET_DIR} -> ${bak}"
+        mv "${AGENT_TARGET_DIR}" "${bak}"
+    fi
+
+    ln -s "${src}" "${AGENT_TARGET_DIR}"
+    info "已创建软链接: ${AGENT_TARGET_DIR} -> ${src}"
+
+    # 软链接不会被 frameworks/.gitignore 的 /*/ 匹配, 写本地 exclude 隐藏,
+    # 避免 repo status 把它当成未跟踪文件
+    local exclude="${OPENVELA_DIR}/.repo/projects/frameworks.git/info/exclude"
+    if mkdir -p "$(dirname "${exclude}")" 2>/dev/null; then
+        grep -qxF "/agent" "${exclude}" 2>/dev/null || echo "/agent" >> "${exclude}"
+    fi
+
+    info "完成。之后修改 openvelaAgent 源码, 构建树立即生效 (无需再同步)"
 }
 
 # ── 步骤 4: 启用 Agent 配置 (对应 agent README「menuconfig 启用」, 非交互版) ─
@@ -299,8 +313,7 @@ cmd_menuconfig() {
 
 cmd_build() {
     [ -d "${OPENVELA_DIR}" ] || die "openvela 目录不存在: ${OPENVELA_DIR} (先执行 download)"
-    [ -d "${AGENT_TARGET_DIR}" ] || die "未找到 openvelaAgent: ${AGENT_TARGET_DIR} (先执行 install)"
-    cmd_install
+    cmd_link
     cmd_enable
     info "编译 openvela (${AGENT_CONFIG}, -j${AGENT_JOBS})..."
     (
@@ -324,7 +337,7 @@ cmd_emulator() {
 # ── Linux 独立编译 (对应 agent README「Linux 构建」) ─────────────────────────
 
 cmd_linux() {
-    # 优先在源仓库构建, 避免构建产物混入树内派生副本 (install 会清理它)
+    # 优先在源仓库构建, 避免构建产物混入构建树
     local pkg=""
     if [ -d "${AGENT_SOURCE}/agent_main" ]; then
         pkg="${AGENT_SOURCE}/agent_main"
@@ -372,7 +385,7 @@ cmd_help() {
 case "${1:-help}" in
     all)        cmd_all ;;
     download)   cmd_download ;;
-    install)    cmd_install ;;
+    link)       cmd_link ;;
     enable)     cmd_enable ;;
     menuconfig) cmd_menuconfig ;;
     build)      cmd_build ;;
